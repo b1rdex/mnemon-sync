@@ -196,6 +196,45 @@ ok "content edit wins by updated_at while usage fields survive via max (both dir
 [ "$(sqlite3 "$DBU1" "SELECT last_accessed_at FROM insights WHERE id='R3';")" = "$T2" ] || fail "usage: R3 newest last_accessed_at not applied on hot device"
 ok "concurrent bumps converge to max(access_count) and max(last_accessed_at)"
 
+echo "== assert export includes a committed update still in the WAL =="
+MNEMON_DATA_DIR="$A" MNEMON_SYNC_DIR="$SHARED" MNEMON_SYNC_HOST=laptop \
+  python3 - "$SCRIPT" "$DBA" "$SHARED/default/laptop.db" <<'PYWAL'
+import os, sqlite3, subprocess, sys
+from contextlib import closing
+
+script, live, snapshot = sys.argv[1:]
+
+def published_content():
+    with closing(sqlite3.connect(snapshot)) as db:
+        return db.execute("SELECT content FROM insights WHERE id='AAA-laptop'").fetchone()[0]
+
+with closing(sqlite3.connect(live)) as writer:
+    assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    subprocess.run([script, "export"], check=True)
+    # Model an older checkpoint even when the filesystem clock has coarse ticks.
+    os.utime(live, (1, 1))
+    before = os.stat(live).st_mtime_ns
+    writer.execute("UPDATE insights SET content='WAL-only edit' WHERE id='AAA-laptop'")
+    writer.commit()
+    assert os.stat(live).st_mtime_ns == before
+    wal = os.stat(live + "-wal")
+    assert wal.st_size > 0
+    # Cover filesystems on which the snapshot and the WAL have equal timestamps.
+    os.utime(snapshot, ns=(wal.st_mtime_ns, wal.st_mtime_ns))
+    subprocess.run([script, "export"], check=True)
+    assert published_content() == "WAL-only edit", "WAL-only edit missing from snapshot"
+
+    writer.execute("UPDATE insights SET content='checkpointed edit' WHERE id='AAA-laptop'")
+    writer.commit()
+    assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+    stamp = os.stat(live).st_mtime_ns
+    os.utime(snapshot, ns=(stamp, stamp))
+    subprocess.run([script, "export"], check=True)
+    assert published_content() == "checkpointed edit", "checkpointed edit missing at equal mtimes"
+PYWAL
+ok "export includes WAL-only and checkpointed commits at equal snapshot mtimes"
+
 echo "== assert install-hooks idempotency + non-destructiveness =="
 ST="$ROOT/settings.json"
 cat > "$ST" <<JSON

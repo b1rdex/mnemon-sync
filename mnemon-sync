@@ -135,8 +135,9 @@ cmd_export() {
     dest_dir="$SYNC_DIR/$store"
     dest="$dest_dir/$HOST.db"
     mkdir -p "$dest_dir"
-    # mtime guard: skip if live DB hasn't changed since the last snapshot
-    if [ -f "$dest" ] && [ ! "$live" -nt "$dest" ]; then
+    # Commits may still be in the WAL. After a checkpoint the main file is
+    # authoritative again, but equal mtimes cannot establish which is newer.
+    if [ -f "$dest" ] && [ ! -s "${live}-wal" ] && [ "$dest" -nt "$live" ]; then
       log "export: $store unchanged, skip"
       continue
     fi
