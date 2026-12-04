@@ -24,7 +24,7 @@ works with a stock, upstream mnemon install — nothing to patch or rebuild.
 |---|---|---|
 | What to sync | Per-device binary `.db` snapshot (not the live DB, not JSONL) | SQLite does the merge via `ATTACH`; embeddings ride along in columns for free; least code |
 | Conflict model | State-based **LWW** on the `insights` table, keyed by `updated_at`; usage fields (`access_count`, `last_accessed_at`) merge by **max** instead | mnemon's model fits exactly: UUID PKs (no insert collisions), soft-delete tombstones (`gc` never hard-deletes, `forget` only sets `deleted_at`), `updated_at` present on every row. Recall bumps usage *without* touching `updated_at` (mtime/atime split), so those two fields need their own monotone merge — see §4. |
-| Same-insight concurrent edit | Pure LWW (later `updated_at` wins; older revision dropped) | New insights and deletes are never lost; editing the *same* insight on both machines within a sync window is rare for personal memory |
+| Same-insight concurrent edit | Later `updated_at` wins. At a tie, prefer a tombstone, then compare shared content fields. | A timestamp alone cannot order two edits in the same second. |
 | Edges & embeddings | Edges = **union** (`INSERT OR IGNORE`); embeddings travel inside the insight row | Edges are a derived index; a union is a harmless superset. No engine re-run needed (that would require Go). There is no `reindex` CLI command. |
 | Sync scope | A **dedicated `~/.mnemon/sync/` folder** (allowlist) | Live `data/` stays *outside* the shared folder, so it physically cannot leak. Syncthing's `.stignore` is **per-device and not synced**, so a denylist over the whole `~/.mnemon` is a footgun (a fresh/misconfigured device with no ignore file would sync the live DBs everywhere). |
 | Triggers | Claude Code hooks: **import** on `SessionStart`; **export** on `Stop` *and* `SubagentStop`, both mtime-guarded | Memory only changes when an agent runs, and these hooks are already installed by `mnemon setup`. Export is wired to both `Stop` and `SubagentStop` because mnemon writes memory via a **subagent** — see §6. |
@@ -92,7 +92,7 @@ PRAGMA busy_timeout=5000;          -- wait, don't fail, if mnemon is mid-write
 ATTACH '<peer>.db' AS peer;
 BEGIN;
 
--- 1) insights: LWW by updated_at over the COMMON columns. Two exceptions:
+-- 1) insights: LWW over the common columns. A tie keeps the local stored_at.
 --    access_count and last_accessed_at are merged with max() even here, so a
 --    content win never clobbers a higher usage signal from the other device.
 INSERT INTO insights (<common columns>)
@@ -101,7 +101,7 @@ INSERT INTO insights (<common columns>)
     <col>=excluded.<col> ...,
     access_count     = max(coalesce(insights.access_count,0), coalesce(excluded.access_count,0)),
     last_accessed_at = nullif(max(coalesce(insights.last_accessed_at,''), coalesce(excluded.last_accessed_at,'')), '')
-  WHERE excluded.updated_at > insights.updated_at;
+  WHERE (excluded.updated_at, <peer tie fields>) > (insights.updated_at, <local tie fields>);
 
 -- 1b) usage fields for rows the upsert skipped (peer not content-newer):
 --     recall bumps access_count/last_accessed_at WITHOUT touching updated_at,
@@ -129,6 +129,14 @@ exists locally. `WHERE true` is the SQLite idiom that lets an upsert follow a
 `SELECT`. `updated_at` and `last_accessed_at` are stored as RFC3339 UTC text, so
 lexical comparisons (`>`, `max()`) are also chronological — an assumption the
 design relies on (it holds as long as mnemon keeps the RFC3339 format).
+
+For equal timestamps the tombstone wins over a live revision. Otherwise compare
+the remaining shared revision fields in column-name order. SQLite compares each
+field's storage-class name lexically, then its value, using binary collation for text. This selects
+one complete revision regardless of which device imports first. Usage fields,
+local insertion time (`stored_at`) and derived rank (`effective_importance`)
+do not decide ties. Equal-time merges keep each device’s `stored_at`. Pairwise
+comparison covers columns both schemas share with compatible types.
 
 Why usage fields get special treatment: mnemon deliberately splits "when was the
 fact edited" (`updated_at`) from "when was it read" (`last_accessed_at` +
@@ -180,7 +188,7 @@ avoids that.
   occasionally weights aren't perfectly recomputed. Perfect recompute would need
   mnemon's engine (Go) — out of scope.
 - **Concurrent same-insight edit → LWW.** The older revision of that one insight is
-  dropped. New insights and deletes are never lost.
+  dropped. When timestamps tie, the rule in §4 selects one revision.
 - **Usage counters merge by max, not sum.** Concurrent recall bumps on both
   devices converge to the larger counter (4 and 3 from a common 2 → 4, true total
   5). The "this memory is used" signal is never lost, but counts can undercount;

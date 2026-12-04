@@ -34,8 +34,9 @@ instead:
    insights. Merge columns are derived from the live schemas at merge time, so
    devices on different mnemon versions still sync their common columns.
 
-This is a state-based CRDT that converges: new memories and deletions are never
-lost; a concurrent edit of the *same* memory resolves to the latest one.
+When the same insight is edited twice at the same timestamp, a deletion wins
+over an edit. Two edits are ordered by their shared revision fields, so both
+devices select the same content.
 
 It works because of how mnemon stores data: UUID primary keys (no insert
 collisions), soft-delete tombstones (`forget`/`gc` never hard-delete), and an

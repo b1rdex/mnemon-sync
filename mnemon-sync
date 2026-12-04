@@ -32,9 +32,9 @@ need_sqlite() { command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 not found (ma
 # on both DBs, intersected) instead of being hardcoded — devices on different
 # mnemon versions sync their common columns; the rest fall back to defaults.
 
-# db_cols <db> <table> — column names as a space-joined list (table order).
+# db_cols <db> <table> — column names in name order, so both sides compare the same tuple.
 db_cols() {
-  sqlite3 "$1" "SELECT name FROM pragma_table_info('$2');" | tr '\n' ' '
+  sqlite3 "$1" "SELECT name FROM pragma_table_info('$2') ORDER BY name COLLATE BINARY;" | tr '\n' ' '
 }
 
 # has_col "<space-joined list>" <name>
@@ -62,6 +62,10 @@ merge_one() {
     log "merge: $(basename "$peer") has no usable insights table (need id + updated_at); skipped"
     return 1
   fi
+  local revision_key='r.updated_at'
+  if has_col "$ins_cols" deleted_at; then
+    revision_key="$revision_key, r.deleted_at IS NOT NULL"
+  fi
   # Usage fields are a different kind of data than content: recall bumps them
   # WITHOUT touching updated_at (mnemon's mtime/atime split), so plain LWW would
   # drop them. They merge by max() instead — monotone, convergent, and a content
@@ -70,12 +74,19 @@ merge_one() {
     collist="$collist, $c"
     case "$c" in
       id) ;;
+      stored_at)
+        # A tie must not change this device's physical insertion time.
+        setlist="$setlist, stored_at = CASE WHEN excluded.updated_at > insights.updated_at THEN excluded.stored_at ELSE insights.stored_at END" ;;
       access_count)
         setlist="$setlist, access_count = max(coalesce(insights.access_count,0), coalesce(excluded.access_count,0))" ;;
       last_accessed_at)
         setlist="$setlist, last_accessed_at = nullif(max(coalesce(insights.last_accessed_at,''), coalesce(excluded.last_accessed_at,'')), '')" ;;
       *)
-        setlist="$setlist, $c=excluded.$c" ;;
+        setlist="$setlist, $c=excluded.$c"
+        if [ "$c" != updated_at ] && [ "$c" != effective_importance ]; then
+          # NULL-safe SQLite row comparison, including the full bytes of TEXT and BLOB values.
+          revision_key="$revision_key, typeof(r.$c), ifnull(r.$c,0) COLLATE BINARY"
+        fi ;;
     esac
   done
   collist="${collist#, }"; setlist="${setlist#, }"
@@ -110,7 +121,7 @@ BEGIN IMMEDIATE;
 INSERT INTO insights (${collist})
   SELECT ${collist} FROM peer.insights WHERE true
   ON CONFLICT(id) DO UPDATE SET ${setlist}
-  WHERE excluded.updated_at > insights.updated_at;
+  WHERE (${revision_key//r./excluded.}) > (${revision_key//r./insights.});
 -- 1b) usage fields (access_count / last_accessed_at): max-merge for all peer rows
 ${usage_sql}
 -- 2) edges: union (endpoints guaranteed to exist after step 1)

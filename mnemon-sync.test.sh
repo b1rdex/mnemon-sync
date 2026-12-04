@@ -173,8 +173,38 @@ sqlite3 "$DBU2" "UPDATE insights SET content = 'EDITED ON COLD', updated_at = '$
 sqlite3 "$DBU1" "UPDATE insights SET access_count = 4, last_accessed_at = '$T1' WHERE id='R3';"
 sqlite3 "$DBU2" "UPDATE insights SET access_count = 3, last_accessed_at = '$T2' WHERE id='R3';"
 
+# Equal timestamps: opposite table orders must select the same complete revision.
+# The extension columns exercise NULL, opaque bytes, and text after an embedded NUL.
+sqlite3 "$DBU1" "ALTER TABLE insights ADD COLUMN x_note TEXT COLLATE NOCASE; ALTER TABLE insights ADD COLUMN y_data BLOB;"
+sqlite3 "$DBU2" "ALTER TABLE insights ADD COLUMN y_data BLOB; ALTER TABLE insights ADD COLUMN x_note TEXT COLLATE NOCASE;"
+for db in "$DBU1" "$DBU2"; do
+  if [ "$(sqlite3 "$db" "SELECT count(*) FROM pragma_table_info('insights') WHERE name='stored_at';")" = 0 ]; then
+    sqlite3 "$db" "ALTER TABLE insights ADD COLUMN stored_at TEXT;"
+  fi
+  ins "$db" "tie-edit" "same content" "$T1"
+  ins "$db" "tie-delete" "old content" "$T1"
+  ins "$db" "tie-blob" "opaque" "$T1"
+done
+sqlite3 "$DBU1" "UPDATE insights SET x_note=CAST(X'610041' AS TEXT), y_data=NULL, access_count=7,
+  effective_importance=0.9, stored_at='$T2' WHERE id='tie-edit';
+  UPDATE insights SET content='zzz edit', last_accessed_at='$T2' WHERE id='tie-delete';
+  UPDATE insights SET y_data=X'FF00' WHERE id='tie-blob';"
+sqlite3 "$DBU2" "UPDATE insights SET x_note=CAST(X'610061' AS TEXT), y_data=X'00', effective_importance=0.1, stored_at='$T1'
+  WHERE id='tie-edit';
+  UPDATE insights SET deleted_at='$T1' WHERE id='tie-delete';
+  UPDATE insights SET y_data=X'FF01' WHERE id='tie-blob';"
+
 runU1 export; runU2 export
 runU1 import; runU2 import
+
+for db in "$DBU1" "$DBU2"; do
+  [ "$(sqlite3 "$db" "SELECT hex(x_note),hex(y_data),access_count,effective_importance FROM insights WHERE id='tie-edit';")" = '610061|00|7|0.1' ] || fail "equal-time revisions diverged"
+  [ "$(sqlite3 "$db" "SELECT deleted_at,last_accessed_at FROM insights WHERE id='tie-delete';")" = "$T1|$T2" ] || fail "tied deletion or usage lost"
+  [ "$(sqlite3 "$db" "SELECT hex(y_data) FROM insights WHERE id='tie-blob';")" = FF01 ] || fail "tied binary values diverged"
+done
+[ "$(sqlite3 "$DBU1" "SELECT stored_at FROM insights WHERE id='tie-edit';")" = "$T2" ] || fail "local insertion time changed on hot device"
+[ "$(sqlite3 "$DBU2" "SELECT stored_at FROM insights WHERE id='tie-edit';")" = "$T1" ] || fail "local insertion time changed on cold device"
+ok "equal-time revisions and tombstones converge in both directions while usage takes the maximum"
 
 # (A) bump propagated to the cold device, kept on the hot one
 [ "$(sqlite3 "$DBU2" "SELECT access_count FROM insights WHERE id='R1';")" = 2 ] || fail "usage: R1 access_count did not reach cold device"
